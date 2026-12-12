@@ -1,0 +1,5 @@
+{
+  "name": "gemini-account-switcher",
+  "private": true,
+  "scripts": { "test": "node --test \"tests/*.test.*\"" }
+}
