@@ -19,7 +19,6 @@
       </div>
     </div>
     <div id="topActions" class="top-actions" hidden>
-      <button id="lockBtn" class="icon-btn" title="Lock now" aria-label="Lock now" hidden><i class="fa-solid fa-lock"></i></button>
       <button id="settingsBtn" class="icon-btn" title="Settings" aria-label="Settings"><i class="fa-solid fa-gear"></i></button>
     </div>
   </header>
@@ -36,85 +35,14 @@
       <button id="notifyErrDismiss" class="icon-btn" type="button" title="Dismiss" aria-label="Dismiss"><i class="fa-solid fa-xmark"></i></button>
     </div>
 
-    <!-- First run -->
-    <section id="setup" class="panel" hidden>
-      <div class="mascot float" aria-hidden="true">
-        <svg viewBox="0 0 120 120">
-          <polygon points="36,44 26,18 52,32" fill="#8AB4F8" stroke="#174EA6" stroke-width="2.5" stroke-linejoin="round"/>
-          <polygon points="34,40 30,24 46,34" fill="#E8F0FE"/>
-          <polygon points="84,44 94,18 68,32" fill="#8AB4F8" stroke="#174EA6" stroke-width="2.5" stroke-linejoin="round"/>
-          <polygon points="86,40 90,24 74,34" fill="#E8F0FE"/>
-          <circle cx="60" cy="62" r="38" fill="#FFFDFB" stroke="#174EA6" stroke-width="2.5"/>
-          <ellipse cx="40" cy="68" rx="5" ry="3" fill="#C9B6F2" opacity="0.6"/>
-          <ellipse cx="80" cy="68" rx="5" ry="3" fill="#C9B6F2" opacity="0.6"/>
-          <ellipse cx="46" cy="58" rx="4.5" ry="6" fill="#1F2A44"/><circle cx="48" cy="56" r="1.8" fill="#fff"/>
-          <ellipse cx="74" cy="58" rx="4.5" ry="6" fill="#1F2A44"/><circle cx="76" cy="56" r="1.8" fill="#fff"/>
-          <path d="M57 63 Q60 65 63 63" stroke="#174EA6" stroke-width="2" fill="none" stroke-linecap="round"/>
-          <path d="M48 70 Q60 64 72 70 L72 84 Q60 96 48 84 Z" fill="url(#shieldGrad)" stroke="#1A5CC8" stroke-width="2"/>
-          <rect x="56" y="75" width="8" height="7" rx="1.5" fill="#fff"/>
-          <path d="M58 75 V72 A2 2 0 0 1 62 72 V75" fill="none" stroke="#fff" stroke-width="1.5"/>
-          <defs><linearGradient id="shieldGrad" x1="48" y1="65" x2="72" y2="95" gradientUnits="userSpaceOnUse"><stop stop-color="#5B9BF8"/><stop offset="1" stop-color="#1A66D6"/></linearGradient></defs>
-        </svg>
-      </div>
-      <h2>Protect your saved logins</h2>
-      <p class="lead">Saved logins are session cookies, which work like passwords. Encrypt them with a passphrase so they stay private on this device.</p>
-      <div class="field">
-        <label class="field-label" for="setupPass"><span>Create passphrase</span><small>Min 6 characters</small></label>
-        <input id="setupPass" type="password" placeholder="Passphrase" autocomplete="new-password">
-      </div>
-      <div id="setupMeter"></div>
-      <div class="field">
-        <label class="field-label" for="setupPass2"><span>Confirm passphrase</span></label>
-        <input id="setupPass2" type="password" placeholder="Repeat passphrase" autocomplete="new-password">
-      </div>
-      <div class="stack">
-        <button id="setupEncrypt" class="btn primary block"><i class="fa-solid fa-lock"></i> Encrypt with passphrase</button>
-        <button id="setupSkip" class="btn ghost block">Skip for now (unencrypted)</button>
-      </div>
-      <p class="note"><i class="fa-solid fa-circle-info"></i><span><strong>Notice:</strong> A forgotten passphrase cannot be recovered. You would need to add your accounts again.</span></p>
-      <p class="trust"><i class="fa-solid fa-shield-halved"></i> AES-256-GCM &middot; Stays on this device only</p>
-    </section>
-
-    <!-- Locked -->
-    <section id="lock" class="panel" hidden>
-      <div class="mascot sleepy" aria-hidden="true">
-        <svg viewBox="0 0 120 120">
-          <ellipse class="m-body" cx="60" cy="65" rx="38" ry="32" stroke-width="2"/>
-          <path d="M88 74 C100 50, 75 35, 55 42" stroke="#4285F4" stroke-width="9" stroke-linecap="round" fill="none"/>
-          <circle class="m-head" cx="48" cy="60" r="22" stroke-width="2"/>
-          <polygon class="m-ear" points="30,48 20,40 38,44"/><polygon class="m-ear" points="56,44 65,36 58,52"/>
-          <path d="M38 60 Q43 64 48 60" stroke="#A89E92" stroke-width="2" fill="none" stroke-linecap="round"/>
-          <text x="75" y="38" font-size="12" fill="#1A73E8" font-family="monospace" font-weight="bold">Z</text>
-          <text x="86" y="26" font-size="9" fill="#8AB4F8" font-family="monospace">z</text>
-          <text x="94" y="16" font-size="7" fill="#C9B6F2" font-family="monospace">z</text>
-          <rect x="58" y="72" width="16" height="13" rx="3" fill="#8E24AA"/>
-          <path d="M62 72 V67 A4 4 0 0 1 70 67 V72" fill="none" stroke="#8E24AA" stroke-width="2"/>
-          <circle cx="66" cy="78" r="1.5" fill="#fff"/>
-        </svg>
-      </div>
-      <h2>Accounts are locked</h2>
-      <p class="lead">Enter your master passphrase to unlock your saved accounts.</p>
-      <div id="lockForm" class="panel-lock-form">
-        <input id="lockPass" type="password" placeholder="Passphrase" autocomplete="current-password">
-        <p id="lockErr" class="field-error" hidden><i class="fa-solid fa-circle-exclamation"></i> Incorrect passphrase.</p>
-        <div class="row2">
-          <button id="unlockBtn" class="btn primary"><i class="fa-solid fa-lock-open"></i> Unlock</button>
-          <button id="closeLockBtn" class="btn"><i class="fa-solid fa-xmark"></i> Close</button>
-        </div>
-      </div>
-      <div class="stack">
-        <button id="resetAllBtn" class="btn danger-ghost block"><i class="fa-solid fa-trash-can"></i> Forgotten passphrase? Reset all data</button>
-      </div>
-    </section>
-
     <!-- Main -->
     <section id="main" hidden>
       <div id="session"></div>
-      <div id="inUse" class="in-use" hidden></div>
       <div id="nextUp" class="next-up" hidden></div>
       <div class="section-title">
         <span id="listTitle">Accounts</span>
         <span id="count" class="count">0</span>
+        <button id="refreshAllBtn" class="icon-btn mini" type="button" title="Read Gemini's Usage page for every signed-in account" aria-label="Refresh usage for all accounts"><i class="fa-solid fa-rotate-right"></i></button>
         <button id="sortBtn" class="sort-btn" type="button"></button>
       </div>
       <div id="list"></div>
@@ -164,7 +92,7 @@
         <label class="pref clickable">
           <div class="pref-text">
             <div class="pref-title">Auto-refresh usage</div>
-            <div class="pref-desc">While a Gemini tab is open, read Gemini's Usage page every 10 minutes (it opens in a background tab for a moment and closes again). Turn off to read only when you press refresh.</div>
+            <div class="pref-desc">Every 10 minutes, read the Usage page of each account that has a Gemini tab open (it opens in a background tab for a moment and closes again). Turn off to read only when you press refresh.</div>
           </div>
           <span class="switch">
             <input id="autoRefreshInput" type="checkbox">
@@ -188,26 +116,15 @@
       </div>
 
       <div class="group">
-        <h2 class="group-title">Security</h2>
+        <h2 class="group-title">Switching</h2>
         <div class="pref">
-          <div id="encIcon" class="pref-icon"></div>
           <div class="pref-text">
-            <div id="encTitle" class="pref-title"></div>
-            <div id="encDesc" class="pref-desc"></div>
+            <div class="pref-title">Switch opens in</div>
+            <div class="pref-desc">Gemini opens another account in a new tab, so that is the default. If that account already has a tab, it is shown instead of opening a second one.</div>
           </div>
-          <div id="encBox"></div>
-        </div>
-        <div id="encForm"></div>
-        <div id="autoLockRow" class="pref">
-          <div class="pref-text">
-            <div class="pref-title">Auto-lock</div>
-            <div class="pref-desc">Lock after the popup has been idle for this long. You enter the passphrase again to unlock.</div>
-          </div>
-          <div id="autoLockSeg" class="seg" role="group" aria-label="Auto-lock after">
-            <button type="button" data-min="5">5m</button>
-            <button type="button" data-min="15">15m</button>
-            <button type="button" data-min="30">30m</button>
-            <button type="button" data-min="0">Never</button>
+          <div id="switchSeg" class="seg" role="group" aria-label="Switch opens in">
+            <button type="button" data-mode="tab">New tab</button>
+            <button type="button" data-mode="same">This tab</button>
           </div>
         </div>
         <label class="pref clickable">
@@ -220,16 +137,13 @@
             <span class="track"><span class="thumb"></span></span>
           </span>
         </label>
-        <label id="confirmRow" class="pref clickable">
+        <div id="restoreRow" class="pref" hidden>
           <div class="pref-text">
-            <div class="pref-title">Ask for passphrase to switch</div>
-            <div class="pref-desc" id="confirmDesc">Re-enter your passphrase before switching accounts. Needs encryption turned on.</div>
+            <div class="pref-title">Removed accounts</div>
+            <div id="restoreDesc" class="pref-desc"></div>
           </div>
-          <span class="switch">
-            <input id="confirmInput" type="checkbox">
-            <span class="track"><span class="thumb"></span></span>
-          </span>
-        </label>
+          <button id="restoreBtn" class="btn small" type="button">Bring back</button>
+        </div>
       </div>
 
       <div class="group">
@@ -237,7 +151,7 @@
         <div class="pref">
           <div class="pref-text">
             <div class="pref-title">Reset all data</div>
-            <div class="pref-desc">Delete saved accounts and the passphrase from this extension.</div>
+            <div class="pref-desc">Clear names, notes, usage readings and settings from this extension. Your Google sign-ins are not touched.</div>
           </div>
           <button id="resetBtn" class="btn small danger-outline"><i class="fa-solid fa-trash-can"></i> Reset</button>
         </div>
@@ -263,10 +177,6 @@
         <h3 id="modalTitle">Confirm</h3>
       </div>
       <p id="modalText"></p>
-      <div id="modalPassWrap" hidden>
-        <input id="modalPass" type="password" placeholder="Passphrase" autocomplete="current-password">
-        <p id="modalErr" class="field-error" hidden><i class="fa-solid fa-circle-exclamation"></i> Incorrect passphrase.</p>
-      </div>
       <div class="dialog-actions">
         <button id="modalCancel" class="btn">Cancel</button>
         <button id="modalOk" class="btn primary">Continue</button>

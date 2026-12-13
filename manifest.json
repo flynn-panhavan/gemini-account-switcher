@@ -1,21 +1,20 @@
 {
   "manifest_version": 3,
   "name": "Gemini Account Switcher",
-  "version": "1.1.0",
-  "description": "Save and switch between your own Google accounts on Gemini, open a second account in a private window, and see your real Gemini usage (from Gemini's Usage page) with alerts before you hit a limit.",
+  "version": "2.0.0",
+  "description": "Switch between the Google accounts you are signed in to on Gemini without signing out of any of them, and see each account's real Gemini usage (from Gemini's Usage page) with alerts before you hit a limit.",
   "permissions": [
-    "cookies",
     "storage",
     "alarms",
-    "notifications",
-    "declarativeNetRequestWithHostAccess"
+    "notifications"
   ],
   "host_permissions": [
     "https://gemini.google.com/*",
-    "https://*.google.com/*"
+    "https://accounts.google.com/*"
   ],
   "background": {
-    "service_worker": "background/background.js"
+    "service_worker": "background/background.js",
+    "type": "module"
   },
   "content_scripts": [
     {

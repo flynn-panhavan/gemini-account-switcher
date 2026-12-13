@@ -1,5 +1,7 @@
 // Watches Gemini (gemini.google.com) for the two notices Gemini itself shows and reports them
-// to the background worker:
+// to the background worker. Several Google accounts can be open in different tabs at once
+// (gemini.google.com/u/0/..., /u/1/...), so every message says which account it comes from:
+// the email read from the page and the /u/N/ position of the address.
 //   1. warning: Gemini tells you that you are nearing your usage limit
 //   2. limit:   Gemini tells you that you have reached it, and when it refreshes
 // Gemini's exact wording is not documented and changes, so the patterns below are strict
@@ -147,6 +149,16 @@
   if (typeof module !== "undefined") module.exports = { parseReset, classify, parsePct, parseUsageReset, parseUsageBlock };
   if (typeof document === "undefined") return;
 
+  // Which signed-in position this page's address is: /u/2/app -> 2, no prefix -> 0 (the default account).
+  function urlIndex() {
+    const m = /^\/u\/(\d+)(?:\/|$)/.exec(location.pathname);
+    if (m) return +m[1];
+    const a = new URLSearchParams(location.search).get("authuser");
+    return a && /^\d+$/.test(a) ? +a : 0;
+  }
+  // Sent with every message so the background worker credits the right account.
+  const ident = () => ({ email: findEmail(), index: urlIndex() });
+
   // Skip the chat transcript and the prompt box. Gemini renders what you type in <user-query>
   // and what it writes in .markdown blocks; the prompt box is a <rich-textarea>.
   function excluded(n) {
@@ -172,8 +184,8 @@
     try {
       chrome.runtime.sendMessage(
         hit.kind === "warning"
-          ? { type: "usage-warning", pct: hit.pct, explicit: hit.explicit, resetAt, text: text.slice(0, 200) }
-          : { type: "limit-detected", resetAt, text: text.slice(0, 200) }
+          ? { ...ident(), type: "usage-warning", pct: hit.pct, explicit: hit.explicit, resetAt, text: text.slice(0, 200) }
+          : { ...ident(), type: "limit-detected", resetAt, text: text.slice(0, 200) }
       );
     } catch {
       /* extension was reloaded; ignore */
@@ -223,8 +235,8 @@
   // ---- Which Google account is this page signed in as? ----
   // The account button in the page header carries the address in its label, for example
   // "Google Account: Name (name@gmail.com)". The label is translated, but the address in
-  // brackets at the end is not, so only that part is read. Used to recognise a login whose
-  // cookie changed.
+  // brackets at the end is not, so only that part is read. It is the page's own word on which
+  // account it shows, so it wins over the /u/N/ position when the two disagree.
   function findEmail() {
     const els = document.querySelectorAll('a[href*="accounts.google.com"][aria-label], button[aria-label*="@"], a[aria-label*="@"]');
     for (const el of [...els].slice(0, 30)) {
@@ -241,7 +253,7 @@
     const email = findEmail();
     if (!email || (email === sentEmail && Date.now() - sentAt < 10 * 60000)) return;
     try {
-      chrome.runtime.sendMessage({ type: "account-email", email });
+      chrome.runtime.sendMessage({ type: "account-email", email, index: urlIndex() });
       sentEmail = email;
       sentAt = Date.now();
     } catch {
@@ -292,7 +304,7 @@
     lastUsageKey = key;
     lastUsageAt = Date.now();
     try {
-      chrome.runtime.sendMessage({ type: "gemini-usage", session: u.session, weekly: u.weekly });
+      chrome.runtime.sendMessage({ ...ident(), type: "gemini-usage", session: u.session, weekly: u.weekly });
     } catch {
       /* extension was reloaded; ignore */
     }
@@ -314,7 +326,7 @@
   // ---- Usage pill (shadow DOM, so the notice scan above never sees it) ----
   let st = {};
   let collapsed = false;
-  let tabProfileId = null; // set when this tab has its own account (a tab session)
+  let myProfileId = null; // the saved account this tab shows
 
   const host = document.createElement("div");
   host.id = "gas-pill-host";
@@ -387,7 +399,7 @@
       return;
     }
     const meta = st.meta || {};
-    const p = (st.profiles || []).find((x) => x.id === (tabProfileId || st.activeId));
+    const p = (st.profiles || []).find((x) => x.id === myProfileId);
     const u = p && (st.usage || {})[p.id];
     if (meta.pill === false || !p) {
       host.remove();
@@ -412,16 +424,15 @@
     q(".tm").textContent =
       pct == null ? "Open Usage" : expired ? "Reset" : u.resetKnown === false ? "\u2014" : dur(end - Date.now());
     pillEl.title =
-      (tabProfileId ? "This tab has its own account. " : "") +
       (u && u.readAt ? `Read from Gemini's Usage page ${dur(Date.now() - u.readAt)} ago. ` : "Open Gemini's Usage page to read your usage. ") +
       (collapsed ? "Click to expand" : "Click to collapse");
   }
 
-  // Ask the background which account this tab uses (its own, or the shared login).
+  // Ask the background which saved account this tab shows.
   async function whoami() {
     try {
-      const r = await chrome.runtime.sendMessage({ type: "whoami" });
-      tabProfileId = (r && r.profileId) || null;
+      const r = await chrome.runtime.sendMessage({ ...ident(), type: "whoami" });
+      myProfileId = (r && r.profileId) || null;
     } catch {
       /* extension was reloaded */
     }
@@ -430,7 +441,7 @@
   async function load() {
     try {
       await whoami();
-      st = await chrome.storage.local.get(["activeId", "usage", "profiles", "meta"]);
+      st = await chrome.storage.local.get(["usage", "profiles", "meta"]);
       render();
     } catch {
       /* extension was reloaded */
@@ -454,8 +465,8 @@
   chrome.storage.onChanged.addListener((c, area) => {
     if (area !== "local") return;
     if (c.pillCollapsed) collapsed = !!c.pillCollapsed.newValue;
-    if (c.usage || c.activeId || c.profiles || c.meta || c.pillCollapsed) load();
+    if (c.usage || c.signedIn || c.profiles || c.meta || c.pillCollapsed) load();
   });
   setInterval(() => !document.hidden && render(), 1000);
-  setInterval(() => !document.hidden && load(), 10000); // pick up a tab session being added or released
+  setInterval(() => !document.hidden && load(), 10000); // the account order can change when accounts are added or removed
 })();

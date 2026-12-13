@@ -1,17 +1,10 @@
 import { smartSort, nextUp } from "../lib/sort.js";
-import { passphraseStrength, MIN_PASSPHRASE } from "../lib/strength.js";
-import { deriveKey, exportKey, importKey, encrypt, decrypt, randomSalt, sha256hex } from "../lib/crypto.js";
-import { mergeCookies } from "../lib/cookieheader.js";
-import { isAuthCookie, sessionCookie, hasSession } from "../lib/google.js";
+import { normEmail } from "../lib/accounts.js";
 
 const WINDOW_MS = 5 * 60 * 60 * 1000;
-const ORIGIN = "https://gemini.google.com";
-// Where "add another account" sends you after the Google login has been cleared.
-const SIGN_IN = "https://accounts.google.com/ServiceLogin?continue=" + encodeURIComponent(ORIGIN + "/app");
-const NEW_CHAT = ORIGIN + "/app";
 
 const $ = (sel) => document.querySelector(sel);
-const state = { meta: {}, profiles: [], activeId: null, usage: {}, key: null, priv: { allowed: true, profileId: null } };
+const state = { meta: {}, profiles: [], activeId: null, activeKind: "default", usage: {}, signedIn: { list: [], ok: true, at: 0 } };
 let busy = false;
 
 // ---------- small helpers ----------
@@ -35,6 +28,7 @@ const btnContent = (btn, iconName, label) => {
 };
 
 
+
 // ---------- toast and views ----------
 
 let toastTimer;
@@ -52,32 +46,27 @@ let currentView = "main";
 function show(screen) {
   currentView = screen;
   closeMenu();
-  for (const id of ["setup", "lock", "main", "settings"]) $("#" + id).hidden = id !== screen;
-  const titles = {
-    setup: ["Master Passphrase", "AES-256 · stays on this device"],
-    lock: ["Vault Encrypted", "Locked"],
-    main: ["Gemini Accounts", subtitleForMain()],
-    settings: ["Settings", "Preferences and security"],
-  };
-  $("#title").textContent = titles[screen][0];
-  $("#subtitle").textContent = titles[screen][1];
+  for (const id of ["main", "settings"]) $("#" + id).hidden = id !== screen;
+  $("#title").textContent = screen === "settings" ? "Settings" : "Gemini Accounts";
+  $("#subtitle").textContent = screen === "settings" ? "Preferences" : subtitleForMain();
   $("#backBtn").hidden = screen !== "settings";
   $("#logo").hidden = screen === "settings";
-  $("#logo").classList.toggle("locked", screen === "lock");
-  $("#logo").replaceChildren(icon(screen === "lock" ? "lock" : screen === "setup" ? "shield-halved" : "layer-group"));
   $("#topActions").hidden = screen !== "main";
-  $("#lockBtn").hidden = !(screen === "main" && state.meta.encrypted);
   $("#footer").hidden = screen !== "main";
 }
 
+// A saved account is "signed in" when Google lists its email among the browser's accounts.
+const isSignedIn = (p) => !!p.email && state.signedIn.list.some((a) => normEmail(a.email) === normEmail(p.email));
+
 function subtitleForMain() {
   const n = state.profiles.length;
-  if (!n) return "No accounts saved yet";
+  if (!n) return state.signedIn.ok ? "No Google account signed in" : "Could not read your accounts";
   const limited = state.profiles.filter((p) => windowInfo(p.id).limited).length;
-  return `${n} total · ${n - limited} available · ${limited} limit reached`;
+  const out = state.profiles.filter((p) => !isSignedIn(p)).length;
+  return `${n} account${n === 1 ? "" : "s"} \u00b7 ${limited} limit reached` + (out ? ` \u00b7 ${out} signed out` : "");
 }
 
-function askConfirm({ title, text, okLabel = "Continue", danger = false, passphrase = false }) {
+function askConfirm({ title, text, okLabel = "Continue", danger = false }) {
   return new Promise((resolve) => {
     const modal = $("#modal");
     $("#modalTitle").textContent = title;
@@ -88,36 +77,16 @@ function askConfirm({ title, text, okLabel = "Continue", danger = false, passphr
     const ok = $("#modalOk");
     ok.className = "btn primary" + (danger ? " danger" : "");
     ok.textContent = okLabel;
-    const pw = $("#modalPass");
-    $("#modalPassWrap").hidden = !passphrase;
-    $("#modalErr").hidden = true;
-    pw.value = "";
-    pw.classList.remove("is-bad");
     modal.hidden = false;
-    (passphrase ? pw : ok).focus();
+    ok.focus();
     const done = (v) => {
       modal.hidden = true;
       ok.removeEventListener("click", onOk);
       $("#modalCancel").removeEventListener("click", onNo);
       document.removeEventListener("keydown", onKey);
-      pw.removeEventListener("keydown", onPwKey);
-      pw.value = "";
       resolve(v);
     };
-    const onOk = async () => {
-      if (!passphrase) return done(true);
-      try {
-        const key = await deriveKey(pw.value, state.meta.salt);
-        await decrypt(key, state.meta.verifier);
-        done(true);
-      } catch {
-        $("#modalErr").hidden = false;
-        pw.classList.add("is-bad");
-        pw.select();
-      }
-    };
-    const onPwKey = (e) => e.key === "Enter" && onOk();
-    pw.addEventListener("keydown", onPwKey);
+    const onOk = () => done(true);
     const onNo = () => done(false);
     const onKey = (e) => e.key === "Escape" && done(false);
     ok.addEventListener("click", onOk);
@@ -178,145 +147,27 @@ function emailEl(email) {
   return node;
 }
 
-// Adds a Show/Hide button to a password input.
-function addPwToggle(input) {
-  const btn = el("button", { type: "button", class: "pwtoggle", tabindex: "-1", title: "Show password", "aria-label": "Show password" }, icon("eye"));
-  const wrap = el("div", { class: "pw" });
-  input.replaceWith(wrap);
-  wrap.append(input, btn);
-  btn.addEventListener("click", () => {
-    const hidden = input.type === "password";
-    input.type = hidden ? "text" : "password";
-    btn.replaceChildren(icon(hidden ? "eye-slash" : "eye"));
-    btn.title = btn.ariaLabel = hidden ? "Hide password" : "Show password";
-    input.focus();
-  });
-}
-
-// Live strength meter under a passphrase input; optional confirm input gets a match tint.
-function attachStrength(input, host, confirm) {
-  const label = el("span", { class: "strength-label" });
-  const bits = el("span", { class: "mono" });
-  const meter = el(
-    "div",
-    { class: "strength", "data-score": "0" },
-    el("div", { class: "strength-head" }, el("span", {}, "Passphrase strength: ", label), bits),
-    el("div", { class: "strength-bars" }, el("span"), el("span"), el("span"), el("span"))
-  );
-  host.replaceChildren(meter);
-  const update = () => {
-    const r = passphraseStrength(input.value);
-    meter.dataset.score = r.score;
-    label.textContent = r.label;
-    bits.textContent = r.bits && input.value ? `≈ ${r.bits} bits (estimate)` : "";
-    meter.hidden = !input.value;
-    if (confirm) {
-      confirm.classList.toggle("is-ok", !!confirm.value && confirm.value === input.value);
-      confirm.classList.toggle("is-bad", !!confirm.value && confirm.value !== input.value);
-    }
-  };
-  input.addEventListener("input", update);
-  if (confirm) confirm.addEventListener("input", update);
-  update();
-}
-
 // ---------- storage ----------
 
+const normSignedIn = (s) => ({ list: (s && s.list) || [], ok: !s || s.ok !== false, at: (s && s.at) || 0 });
+
 async function load() {
-  const d = await chrome.storage.local.get(["meta", "profiles", "activeId", "usage", "diag", "notifyError"]);
+  const d = await chrome.storage.local.get(["meta", "profiles", "activeId", "activeKind", "usage", "diag", "notifyError", "signedIn"]);
   state.notifyError = d.notifyError || null;
   state.diag = d.diag || {};
   state.meta = d.meta || {};
   state.profiles = d.profiles || [];
   state.activeId = d.activeId || null;
+  state.activeKind = d.activeKind || "default";
   state.usage = d.usage || {};
+  state.signedIn = normSignedIn(d.signedIn);
 }
 
 const saveProfiles = () => chrome.storage.local.set({ profiles: state.profiles });
 const saveMeta = () => chrome.storage.local.set({ meta: state.meta });
-const saveActive = () => chrome.storage.local.set({ activeId: state.activeId });
 const saveUsage = () => chrome.storage.local.set({ usage: state.usage });
 
-// ---------- cookies ----------
-
-// The Google sign-in cookies only (see lib/google.js). Consent and preference cookies are
-// not part of an account and are never touched.
-const getGoogleCookies = async () => (await chrome.cookies.getAll({ domain: "google.com" })).filter(isAuthCookie);
-
-function cookieUrl(c) {
-  return `http${c.secure ? "s" : ""}://${c.domain.replace(/^\./, "")}${c.path}`;
-}
-
-async function clearGoogleCookies() {
-  const all = await getGoogleCookies();
-  await Promise.all(all.map((c) => chrome.cookies.remove({ url: cookieUrl(c), name: c.name })));
-}
-
-async function restoreCookies(list) {
-  for (const c of list) {
-    const d = {
-      url: cookieUrl(c),
-      name: c.name,
-      value: c.value,
-      path: c.path,
-      secure: c.secure,
-      httpOnly: c.httpOnly,
-      sameSite: c.sameSite,
-    };
-    if (!c.hostOnly) d.domain = c.domain;
-    if (!c.session && c.expirationDate) d.expirationDate = c.expirationDate;
-    try {
-      await chrome.cookies.set(d);
-    } catch (e) {
-      console.warn("cookie not restored", c.name, e);
-    }
-  }
-}
-
-async function pack(cookies) {
-  return state.meta.encrypted ? encrypt(state.key, cookies) : cookies;
-}
-
-async function unpack(profile) {
-  return state.meta.encrypted ? decrypt(state.key, profile.data) : profile.data;
-}
-
-async function currentSession() {
-  const cookies = await getGoogleCookies();
-  const sk = sessionCookie(cookies);
-  if (!sk) return null;
-  return { cookies, fp: await sha256hex(sk.value) };
-}
-
-// Email of the Google account signed in right now, or null if it can't be read. The background
-// worker does the lookup (it reads Gemini's own page, or what an open Gemini tab reported).
-async function lookupEmail() {
-  try {
-    const r = await sendBg({ type: "lookup-email" });
-    return r.email ? String(r.email).trim() : null;
-  } catch {
-    return null;
-  }
-}
-
-const sameEmail = (a, b) => !!a && !!b && a.trim().toLowerCase() === b.trim().toLowerCase();
-
-// Every ordinary Gemini tab follows the new login. A tab sitting on one account's chat goes to
-// a fresh chat (that address does not exist for the other account); other pages reload.
-// Private windows keep their own account. Done in the background worker so it finishes even
-// if this popup closes first.
-async function reloadGeminiTabs(openIfNone = true, url = NEW_CHAT) {
-  try {
-    await sendBg({ type: "refresh-shared-tabs", openIfNone, url });
-  } catch {
-    // worker unavailable: fall back to a plain reload of the normal tabs
-    const tabs = (await chrome.tabs.query({ url: ORIGIN + "/*" })).filter((t) => !t.incognito);
-    if (!tabs.length && openIfNone) await chrome.tabs.create({ url });
-    for (const t of tabs) await chrome.tabs.update(t.id, { url: NEW_CHAT });
-  }
-}
-
-// ---------- tab sessions (one tab, its own account) ----------
+// ---------- talking to the background worker ----------
 
 const sendBg = (msg) =>
   new Promise((resolve, reject) =>
@@ -328,229 +179,63 @@ const sendBg = (msg) =>
     })
   );
 
-// The cookies for this account. The account that is logged in right now uses its live
-// cookies (the freshest copy) and refreshes the saved ones; any other uses its saved copy.
-async function cookiesFor(profile) {
-  const live = await getGoogleCookies();
-  const sess = await currentSession();
-  const cur = sess ? state.profiles.find((p) => p.fp === sess.fp) : null;
-  let cookies;
-  if (cur && cur.id === profile.id) {
-    cookies = live;
-    await refreshSaved(cur, sess);
-    await saveProfiles();
-  } else {
-    cookies = await unpack(profile);
-  }
-  const merged = mergeCookies(cookies, live);
-  if (!hasSession(merged)) {
-    throw new Error(`"${profile.name}" has no saved login. Switch to it once and sign in, then try again.`);
-  }
-  return merged;
-}
 
-async function confirmTabAccess(profile) {
-  if (!(state.meta.confirmSwitch && state.meta.encrypted)) return true;
-  return askConfirm({
-    title: "Confirm",
-    text: `Enter your passphrase to open "${profile.name}" in a private window.`,
-    okLabel: "Continue",
-    passphrase: true,
-  });
-}
-
-// What the private-window button does for this account right now. Pressing it when it
-// could only fail (Incognito access off, or another account already in that window) is
-// replaced by a plain explanation, so no error page or error entry appears.
-function privateAction(p) {
-  const { allowed, profileId } = state.priv;
-  const other = profileId && profileId !== p.id ? state.profiles.find((x) => x.id === profileId) : null;
-  if (!allowed) {
-    return { mode: "off", label: "Private window: turn on Incognito access", title: "Turn on \u201cAllow in Incognito\u201d for this extension (chrome://extensions \u2192 Details) to use private windows", run: () => toast("Turn on \u201cAllow in Incognito\u201d for this extension (chrome://extensions \u2192 Details), then try again.", true) };
-  }
-  if (profileId === p.id) {
-    return { mode: "open", label: "Show private window", title: `${p.name} is open in the private window. Click to show it`, run: focusPrivateWindow };
-  }
-  if (profileId) {
-    const who = other ? other.name : "another account";
-    return { mode: "busy", label: `Private window busy (${who})`, title: `The private window is using ${who}. Close it first`, run: () => toast(`The private window is using "${who}". Close it first, then open this one.`, true) };
-  }
-  return { mode: "free", label: "Open in a private window", title: `Open ${p.name} in a private window`, run: () => openInOwnTab(p.id) };
-}
-
-async function loadPrivate() {
+// Ask Google (through the worker) who is signed in right now, then reload what it stored.
+async function refreshAccounts(force = true) {
   try {
-    state.priv = await sendBg({ type: "private-status" });
+    await sendBg({ type: "list-accounts", force });
   } catch {
-    /* worker unavailable: keep the last known state */
+    /* the worker was busy: show what is stored */
   }
-}
-
-async function focusPrivateWindow() {
-  try {
-    await sendBg({ type: "focus-private" });
-  } catch (e) {
-    toast(e.message || String(e), true);
-    await loadPrivate();
-    renderAll();
-  }
-}
-
-// Opens the account in a private window: its own cookies and storage, so it can run next to
-// the browser login without either one signing the other out.
-async function openInOwnTab(id) {
-  const p = state.profiles.find((x) => x.id === id);
-  if (!p || busy) return;
-  const act = privateAction(p);
-  if (act.mode !== "free") return act.run();
-  busy = true;
-  try {
-    if (!(await confirmTabAccess(p))) return;
-    await sendBg({ type: "open-private-tab", profileId: id, cookies: await cookiesFor(p), url: NEW_CHAT });
-    toast(`Opened "${p.name}" in a private window.`);
-  } catch (e) {
-    const msg = e.message || String(e);
-    // Not bugs: a browser setting, or the window being in use. Say so without logging an error.
-    if (/Allow in Incognito|already signed in as another/.test(msg)) toast(msg, true);
-    else {
-      console.error(e);
-      toast(msg, true);
-    }
-    await loadPrivate();
-    renderAll();
-  } finally {
-    busy = false;
-  }
+  await load();
 }
 
 // ---------- actions ----------
 
-async function addCurrent() {
-  const name = $("#newName").value.trim();
-  if (!name) return toast("Enter a name first.", true);
-  const sess = await currentSession();
-  if (!sess) return toast("No Google login found. Sign in at gemini.google.com first.", true);
-  const email = await lookupEmail();
-  const dup = state.profiles.find((p) => p.fp === sess.fp || sameEmail(p.email, email));
-  if (dup) return toast(`This login is already saved as "${dup.name}".`, true);
-
-  const profile = {
-    id: crypto.randomUUID(),
-    name,
-    email: email || "",
-    fp: sess.fp,
-    data: await pack(sess.cookies),
-    savedAt: Date.now(),
-  };
-  state.profiles.push(profile);
-  state.activeId = profile.id;
-  await Promise.all([saveProfiles(), saveActive()]);
-  $("#newName").value = "";
-  renderAll();
-  toast(`Saved "${name}".`);
-}
-
-// Which saved profile does the current browser session belong to?
-// Fingerprint first; if Google replaced the cookie, match by the signed-in email instead.
-async function profileForSession(sess) {
-  if (!sess) return null;
-  let cur = state.profiles.find((p) => p.fp === sess.fp);
-  const email = !cur || !cur.email ? await lookupEmail() : null;
-
-  if (cur) {
-    if (!cur.email && email) {
-      cur.email = email; // fill in an email that was missing when the account was saved
-      await saveProfiles();
-    }
-    return cur;
-  }
-  if (email) {
-    cur = state.profiles.find((p) => sameEmail(p.email, email));
-    if (cur) {
-      cur.fp = sess.fp;
-      await saveProfiles();
-    }
-    return cur || null; // null = logged in to an account that is not saved
-  }
-  // The email could not be read: fall back to the last known account.
-  return state.profiles.find((p) => p.id === state.activeId) || null;
-}
-
-async function refreshSaved(profile, sess) {
-  profile.data = await pack(sess.cookies);
-  profile.fp = sess.fp;
-  profile.savedAt = Date.now();
-}
-
+// Open an account's Gemini: the tab it already has, or a new one. A signed-out account goes to
+// Google's sign-in instead (its email is filled in where Google allows it).
 async function switchTo(id) {
   if (busy) return;
-  const target = state.profiles.find((p) => p.id === id);
-  if (!target) return;
+  const p = state.profiles.find((x) => x.id === id);
+  if (!p) return;
   busy = true;
   try {
-    if (state.meta.confirmSwitch && state.meta.encrypted) {
-      const sure = await askConfirm({
-        title: "Confirm switch",
-        text: `Enter your passphrase to switch to "${target.name}".`,
-        okLabel: "Switch",
-        passphrase: true,
-      });
-      if (!sure) return;
+    if (!isSignedIn(p)) {
+      await sendBg({ type: "add-account", profileId: id });
+      toast(`Sign in to ${p.email || p.name} in the new tab.`);
+      return;
     }
-    // Decrypt first so a wrong key can't leave you logged out.
-    const targetCookies = await unpack(target);
-
-    const sess = await currentSession();
-    const cur = await profileForSession(sess);
-    if (sess && !cur) {
-      const ok = await askConfirm({
-        title: "Unsaved login",
-        text: "The current login is not saved and will be signed out. Continue?",
-        okLabel: "Sign out and switch",
-      });
-      if (!ok) return;
-    }
-    if (sess && cur) await refreshSaved(cur, sess);
-
-    await clearGoogleCookies();
-    await restoreCookies(targetCookies);
-
-    state.activeId = id;
-    await Promise.all([saveProfiles(), saveActive()]);
-    await reloadGeminiTabs();
-    renderAll();
-    toast(`Switched to "${target.name}".`);
+    const r = await sendBg({ type: "open-account", profileId: id });
+    toast(r.reused ? `Showing "${p.name}".` : `Opened "${p.name}".`);
   } catch (e) {
-    console.error(e);
-    toast("Switch failed: " + (e.message || e), true);
+    if (/NOT_SIGNED_IN/.test(e.message || "")) {
+      await refreshAccounts(true);
+      renderAll();
+      toast(`"${p.name}" is signed out of Google. Press Sign in.`, true);
+    } else {
+      console.error(e);
+      toast(e.message || String(e), true);
+    }
   } finally {
     busy = false;
   }
 }
 
-async function signInOther() {
-  if (busy) return;
-  busy = true;
+// Google's own "Add another account": it ADDS a sign-in and keeps the ones you have.
+async function addAccount() {
   try {
-    const sess = await currentSession();
-    const cur = await profileForSession(sess);
-    if (sess && !cur) {
-      const ok = await askConfirm({
-        title: "Unsaved login",
-        text: "The current login is not saved and will be signed out. Continue?",
-        okLabel: "Sign out",
-      });
-      if (!ok) return;
-    }
-    if (sess && cur) await refreshSaved(cur, sess);
-    await clearGoogleCookies();
-    state.activeId = null;
-    await Promise.all([saveProfiles(), saveActive()]);
-    await reloadGeminiTabs(true, SIGN_IN);
-    renderAll();
-    toast("Signed out. Log in to the other account, then press Add.");
-  } finally {
-    busy = false;
+    await sendBg({ type: "add-account" });
+    toast("Sign in in the new tab. The account appears here by itself.");
+  } catch (e) {
+    toast(e.message || String(e), true);
+  }
+}
+
+async function openUsagePage(id) {
+  try {
+    await sendBg({ type: "open-account", profileId: id, page: "usage" });
+  } catch (e) {
+    toast(e.message || String(e), true);
   }
 }
 
@@ -558,27 +243,37 @@ async function markAvailable(id) {
   delete state.usage[id];
   await saveUsage();
   chrome.alarms.clear("reset:" + id);
-  chrome.action.setBadgeText({ text: "" });
   tickTimers();
   toast("Marked as available");
 }
 
+// Removing hides the account from this list only; Google stays signed in. The email is
+// remembered so the account is not added again until it is brought back from Settings.
 async function deleteProfile(id) {
   const p = state.profiles.find((x) => x.id === id);
   if (!p) return;
   const ok = await askConfirm({
-    title: `Delete "${p.name}"?`,
-    text: "It is removed from this extension only. You stay logged in if it is the current account.",
-    okLabel: "Delete",
+    title: `Remove "${p.name}"?`,
+    text: "It leaves this list only. Your Google sign-in is not touched, and you can bring it back from Settings.",
+    okLabel: "Remove",
     danger: true,
   });
   if (!ok) return;
+  if (p.email) state.meta.hidden = [...new Set([...(state.meta.hidden || []), normEmail(p.email)])];
   state.profiles = state.profiles.filter((x) => x.id !== id);
   delete state.usage[id];
-  if (state.activeId === id) state.activeId = null;
-  await Promise.all([saveProfiles(), saveUsage(), saveActive()]);
+  await Promise.all([saveProfiles(), saveUsage(), saveMeta()]);
   chrome.alarms.clear("reset:" + id);
   renderAll();
+}
+
+async function restoreHidden() {
+  state.meta.hidden = [];
+  await saveMeta();
+  await refreshAccounts(true);
+  renderSettings();
+  renderAll();
+  toast("Removed accounts are back in the list.");
 }
 
 function startRename(profile, nameNode) {
@@ -628,12 +323,17 @@ function makeRing() {
 
 const initial = (name) => (name.trim()[0] || "?").toUpperCase();
 
+// Google's picture for the account when it loaded, the first letter until then.
 function makeAvatar(p, large = false) {
-  return el(
-    "div",
-    { class: "avatar" + (large ? " lg" : ""), "aria-hidden": "true" },
-    initial(p.name)
-  );
+  const box = el("div", { class: "avatar" + (large ? " lg" : ""), "aria-hidden": "true" }, initial(p.name));
+  if (p.avatar && /^https:\/\//.test(p.avatar)) {
+    const img = el("img", { alt: "", src: p.avatar, referrerpolicy: "no-referrer" });
+    img.addEventListener("load", () => {
+      box.classList.add("has-img");
+      box.replaceChildren(img);
+    });
+  }
+  return box;
 }
 
 // ----- account notes -----
@@ -773,22 +473,6 @@ function showMenu(anchor, items) {
   menu.querySelector(".menu-item")?.focus();
 }
 
-// One-click "open this account in a private window", shown next to Switch.
-function tabBtn(p) {
-  const act = privateAction(p);
-  return el(
-    "button",
-    {
-      class: "icon-btn tab-btn is-" + act.mode,
-      type: "button",
-      title: act.title,
-      "aria-label": act.title,
-      onclick: act.run,
-    },
-    icon(act.mode === "open" ? "window-maximize" : "window-restore")
-  );
-}
-
 // ----- per-account alert mute + notification failure notice -----
 const isMuted = (id) => !!(state.meta.muted && state.meta.muted[id]);
 
@@ -846,11 +530,23 @@ function sendTestNotification() {
 const FALLBACK_ICON =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
+
+// A small "open this account's Gemini" button, shown next to Switch.
+const openBtn = (p) =>
+  el("button", { class: "icon-btn tab-btn", type: "button", title: `Open ${p.name} in Gemini`, "aria-label": `Open ${p.name} in Gemini`, onclick: () => switchTo(p.id) }, icon("arrow-up-right-from-square"));
+
 function kebab(p, nameNode) {
   const btn = el("button", { class: "icon-btn kebab", title: "More actions", "aria-label": "More actions", "aria-haspopup": "menu" }, icon("ellipsis-vertical"));
   btn.addEventListener("click", () => {
+    const out = !isSignedIn(p);
     showMenu(btn, [
-      { icon: "window-restore", label: privateAction(p).label, run: privateAction(p).run },
+      ...(out
+        ? [{ icon: "right-to-bracket", label: "Sign in again", run: () => switchTo(p.id) }]
+        : [
+            { icon: "arrow-up-right-from-square", label: "Open Gemini", run: () => switchTo(p.id) },
+            { icon: "gauge-high", label: "Open usage page", run: () => openUsagePage(p.id) },
+            { icon: "rotate-right", label: "Read usage now", run: () => refreshNow(null, p.id) },
+          ]),
       { icon: "pen", label: "Rename", run: () => startRename(p, nameNode) },
       { icon: "note-sticky", label: p.note ? "Edit note" : "Add note", run: () => editNoteFor(p.id) },
       ...(p.note ? [{ icon: "eraser", label: "Clear note", run: () => saveNote(p, "") }] : []),
@@ -858,14 +554,13 @@ function kebab(p, nameNode) {
       isMuted(p.id)
         ? { icon: "bell", label: "Unmute alerts", run: () => setMuted(p.id, false) }
         : { icon: "bell-slash", label: "Mute alerts", run: () => setMuted(p.id, true) },
-      { icon: "trash-can", label: "Delete account", danger: true, run: () => deleteProfile(p.id) },
+      { icon: "trash-can", label: "Remove from list", danger: true, run: () => deleteProfile(p.id) },
     ]);
   });
   return btn;
 }
 
-// ----- session area (active account / unsaved / signed out) -----
-let sessionToken = 0;
+// ----- session area (the account in use / nobody signed in / could not read) -----
 let shownActiveId = null;
 
 function activeCard(p) {
@@ -882,10 +577,10 @@ function activeCard(p) {
         "div",
         { class: "who" },
         el("div", { class: "name-line" }, nameNode, muteMark(p.id), el("span", { class: "dot" })),
-        p.email ? emailEl(p.email) : el("div", { class: "email" }, "Current session")
+        p.email ? emailEl(p.email) : el("div", { class: "email" }, "Signed in")
       ),
-      el("span", { class: "badge" }, "Active"),
-      tabBtn(p),
+      el("span", { class: "badge" }, "Default"),
+      openBtn(p),
       kebab(p, nameNode)
     ),
     el(
@@ -910,75 +605,53 @@ function activeCard(p) {
   );
 }
 
-function unsavedBanner() {
-  const input = el("input", { id: "newName", type: "text", placeholder: "Account name, e.g. Work", maxlength: "40" });
-  const btn = btnContent(el("button", { id: "addBtn", class: "btn primary" }), "floppy-disk", "Save");
-  btn.addEventListener("click", addCurrent);
-  input.addEventListener("keydown", (e) => e.key === "Enter" && addCurrent());
+function banner(ic, info, title, desc, btn) {
   return el(
     "div",
     { class: "banner" },
-    el(
-      "div",
-      { class: "banner-head" },
-      el("div", { class: "banner-icon" }, icon("user-plus")),
-      el(
-        "div",
-        {},
-        el("div", { class: "banner-title" }, "Save this login"),
-        el("div", { class: "banner-desc" }, "You are signed in to Google, but this account is not saved yet.")
-      )
-    ),
-    el("div", { class: "banner-form" }, input, btn)
-  );
-}
-
-function signedOutBanner() {
-  const btn = btnContent(el("button", { class: "btn block" }), "arrow-up-right-from-square", "Open Gemini sign-in");
-  btn.addEventListener("click", () => reloadGeminiTabs(true, SIGN_IN));
-  return el(
-    "div",
-    { class: "banner" },
-    el(
-      "div",
-      { class: "banner-head" },
-      el("div", { class: "banner-icon info" }, icon("right-to-bracket")),
-      el(
-        "div",
-        {},
-        el("div", { class: "banner-title" }, "Not signed in"),
-        el("div", { class: "banner-desc" }, "Sign in at gemini.google.com, then come back to save the account. Or switch to a saved one below.")
-      )
-    ),
+    el("div", { class: "banner-head" }, el("div", { class: "banner-icon" + (info ? " info" : "") }, icon(ic)), el("div", {}, el("div", { class: "banner-title" }, title), el("div", { class: "banner-desc" }, desc))),
     btn
   );
 }
 
-async function renderSession() {
-  const my = ++sessionToken;
-  const sess = await currentSession();
-  if (my !== sessionToken) return;
-  const cur = await profileForSession(sess);
+function signedOutBanner() {
+  const btn = btnContent(el("button", { class: "btn primary block" }), "right-to-bracket", "Sign in to Google");
+  btn.addEventListener("click", addAccount);
+  return banner("right-to-bracket", true, "No Google account is signed in", "Sign in once. Every account you add stays signed in next to the others and shows up here by itself.", btn);
+}
+
+function errorBanner() {
+  const btn = btnContent(el("button", { class: "btn block" }), "rotate-right", "Try again");
+  btn.addEventListener("click", async () => {
+    await refreshAccounts(true);
+    renderAll();
+  });
+  return banner("triangle-exclamation", false, "Couldn\u2019t read your Google accounts", "Check your internet connection. Your saved accounts are still listed below.", btn);
+}
+
+function renderSession() {
   const box = $("#session");
   box.replaceChildren();
+  const cur = state.profiles.find((p) => p.id === state.activeId && isSignedIn(p));
   shownActiveId = cur ? cur.id : null;
-  if (shownActiveId !== state.activeId) {
-    state.activeId = shownActiveId; // keep the stored active account in step with who is logged in
-    await saveActive();
-  }
   if (cur) box.append(activeCard(cur));
-  else if (sess) box.append(unsavedBanner());
-  else box.append(signedOutBanner());
+  else if (!state.signedIn.ok) box.append(errorBanner());
+  else if (!state.signedIn.list.length) box.append(signedOutBanner());
   tickTimers();
 }
 
 // ----- account list -----
 function accountRow(p) {
+  const out = !isSignedIn(p);
   const nameNode = el("div", { class: "name", title: p.name }, p.name);
-  const switchBtn = btnContent(el("button", { class: "btn small", onclick: () => switchTo(p.id) }), "right-left", "Switch");
+  const switchBtn = btnContent(
+    el("button", { class: "btn small", title: out ? "Sign in to this Google account" : "Open this account (its own tab)", onclick: () => switchTo(p.id) }),
+    out ? "right-to-bracket" : "right-left",
+    out ? "Sign in" : "Switch"
+  );
   return el(
     "div",
-    { class: "acct-row", dataset: { id: p.id } },
+    { class: "acct-row" + (out ? " is-out" : ""), dataset: { id: p.id } },
     el(
       "div",
       { class: "r-head" },
@@ -991,7 +664,6 @@ function accountRow(p) {
         p.email ? emailEl(p.email) : null
       ),
       switchBtn,
-      tabBtn(p),
       kebab(p, nameNode)
     ),
     el(
@@ -1005,6 +677,14 @@ function accountRow(p) {
 }
 
 let renderedOrder = "";
+
+// The rows below the account in use. Smart order lists signed-in accounts first (free ones, then
+// warned, then limited by soonest reset) and signed-out accounts last.
+function orderedRows() {
+  const rows = state.profiles.filter((p) => p.id !== shownActiveId);
+  if (state.meta.sort === "manual") return rows;
+  return [...smartSort(rows.filter(isSignedIn), (id) => windowInfo(id)), ...rows.filter((p) => !isSignedIn(p))];
+}
 
 function updateSortBtn() {
   const btn = $("#sortBtn");
@@ -1021,11 +701,12 @@ async function toggleSort() {
   renderList();
 }
 
+
 // "Most free" / "next reset" hint under the list title.
 function updateNextUp() {
   const node = $("#nextUp");
   if (!node) return;
-  const others = state.profiles.filter((p) => p.id !== shownActiveId);
+  const others = state.profiles.filter((p) => p.id !== shownActiveId && isSignedIn(p));
   const n = others.length ? nextUp(others, (id) => windowInfo(id)) : null;
   if (!n) {
     node.hidden = true;
@@ -1042,14 +723,11 @@ function updateNextUp() {
       el("span", {}, free ? `Next up: ${n.profile.name}` : `Next reset: ${n.profile.name}`),
       free ? el("span", { class: "next-tag" }, "Most free") : null
     ),
-    el("div", { class: "next-sub" }, free ? (n.pct == null ? "Ready to switch" : `${Math.round(n.pct)}% used · Ready to switch`) : `Available in ${fmtDur(n.end - Date.now())}`)
+    el("div", { class: "next-sub" }, free ? (n.pct == null ? "Ready to switch" : `${Math.round(n.pct)}% used \u00b7 Ready to switch`) : `Available in ${fmtDur(n.end - Date.now())}`)
   );
   const kids = [el("div", { class: "next-ico" }, icon(free ? "bolt" : "clock")), body];
-  if (free) {
-    kids.push(tabBtn(n.profile));
-    kids.push(btnContent(el("button", { class: "btn small", type: "button", onclick: () => switchTo(n.profile.id) }), null, "Switch"));
-  }
-  const sig = `${free}|${n.profile.id}|${free ? Math.round(n.pct == null ? -1 : n.pct) : fmtDur(n.end - Date.now())}|${state.priv.allowed}|${state.priv.profileId}`;
+  if (free) kids.push(btnContent(el("button", { class: "btn small", type: "button", onclick: () => switchTo(n.profile.id) }), null, "Switch"));
+  const sig = `${free}|${n.profile.id}|${free ? Math.round(n.pct == null ? -1 : n.pct) : fmtDur(n.end - Date.now())}`;
   if (node.dataset.sig !== sig) {
     node.dataset.sig = sig;
     node.replaceChildren(...kids);
@@ -1060,28 +738,22 @@ function renderList() {
   const list = $("#list");
   list.replaceChildren();
   const smart = state.meta.sort !== "manual";
-  let rows = state.profiles.filter((p) => p.id !== shownActiveId);
-  if (smart) rows = smartSort(rows, (id) => windowInfo(id));
+  const rows = orderedRows();
   renderedOrder = smart ? rows.map((p) => p.id).join() : "";
   list.classList.toggle("smart", smart);
   updateSortBtn();
   $("#count").textContent = rows.length;
-  $("#listTitle").textContent = shownActiveId ? "Other accounts" : "Saved accounts";
-  $("#subtitle").textContent = currentView === "main" ? subtitleForMain() : $("#subtitle").textContent;
+  $("#listTitle").textContent = shownActiveId ? "Other accounts" : "Accounts";
+  if (currentView === "main") $("#subtitle").textContent = subtitleForMain();
   if (!rows.length) {
+    const none = !state.profiles.length;
     list.append(
       el(
         "div",
         { class: "empty" },
         $("#tplMascotKey").content.firstElementChild.cloneNode(true),
-        el("b", {}, state.profiles.length ? "No other accounts yet" : "No accounts added yet"),
-        el(
-          "div",
-          {},
-          state.profiles.length
-            ? "Use “Add another account” to save a second login."
-            : "Sign in to Gemini, then save the account here for one-click switching."
-        )
+        el("b", {}, none ? "No accounts yet" : "No other accounts yet"),
+        el("div", {}, none ? "Sign in to Google. Every account you sign in to appears here by itself." : "Use \u201cAdd another account\u201d to sign in to a second one. It stays signed in next to this one.")
       )
     );
     return;
@@ -1094,42 +766,8 @@ function renderList() {
   tickTimers();
 }
 
-// Which account each window is using right now: the normal browser login, and the private window.
-function renderInUse() {
-  const box = $("#inUse");
-  if (!box) return;
-  if (!state.profiles.length) {
-    box.hidden = true;
-    return;
-  }
-  const nameOf = (id) => (state.profiles.find((x) => x.id === id) || {}).name || null;
-  const pill = (ico, label, text, tone, title) =>
-    el(
-      "div",
-      { class: "iu-pill" + (tone ? " " + tone : ""), title },
-      icon(ico),
-      el("div", { class: "iu-text" }, el("span", { class: "iu-label" }, label), el("span", { class: "iu-name" }, text))
-    );
-  const browser = nameOf(shownActiveId);
-  const { allowed, profileId } = state.priv;
-  const priv = profileId ? nameOf(profileId) : null;
-  box.replaceChildren(
-    pill("globe", "Browser", browser || "Not saved", browser ? "on" : "", browser ? `Normal tabs use ${browser}` : "Normal tabs are signed out or use an account that is not saved"),
-    pill(
-      "window-restore",
-      "Private window",
-      !allowed ? "Incognito off" : priv || "Not open",
-      priv ? "on" : "",
-      !allowed ? "Turn on Allow in Incognito for this extension to use a private window" : priv ? `The private window uses ${priv}` : "No account is open in a private window"
-    )
-  );
-  box.hidden = false;
-}
-
 async function renderAll() {
-  await loadPrivate();
-  await renderSession();
-  renderInUse();
+  renderSession();
   renderList();
 }
 
@@ -1162,12 +800,13 @@ function resetText(info) {
 
 const pctText = (n) => (n == null ? "\u2014" : `${Math.round(n)}% used`);
 
+
 function tickTimers() {
   if (currentView === "main") $("#subtitle").textContent = subtitleForMain();
-  // Smart order only changes when an account is warned, becomes limited, or is free again.
+  // Smart order only changes when an account is warned, becomes limited, is free again or signs in/out.
   if (currentView === "main" && state.meta.sort !== "manual" && !dragId && !noteEditing) {
-    const rows = state.profiles.filter((p) => p.id !== shownActiveId);
-    const key = smartSort(rows, (id) => windowInfo(id)).map((p) => p.id).join();
+    const rows = orderedRows();
+    const key = rows.map((p) => p.id).join();
     if (key !== renderedOrder && rows.length) return renderList(); // renderList calls tickTimers again
   }
   updateNextUp();
@@ -1197,35 +836,42 @@ function tickTimers() {
       const badge = node.querySelector(".badge");
       badge.classList.toggle("limited", info.limited);
       badge.classList.toggle("warn", !info.limited && !!info.warn);
-      badge.textContent = info.limited ? "Limit reached" : info.warn ? `Over ${info.warn}%` : "Active";
+      badge.textContent = info.limited ? "Limit reached" : info.warn ? `Over ${info.warn}%` : state.activeKind === "tab" ? "This tab" : "Default";
     } else {
+      const p = state.profiles.find((x) => x.id === node.dataset.id);
+      const out = !!p && !isSignedIn(p);
       const chip = node.querySelector(".row-chip");
-      chip.textContent = info.limited ? `Limited \u00b7 ${info.end ? fmtDur(info.end - Date.now()) : "now"}` : info.warn ? `${info.warn}% used` : info.read ? `${Math.round(info.pct)}% used` : "No reading";
-      chip.classList.toggle("limited", info.limited);
-      chip.classList.toggle("warn", !info.limited && !!info.warn);
+      chip.textContent = out ? "Signed out" : info.limited ? `Limited \u00b7 ${info.end ? fmtDur(info.end - Date.now()) : "now"}` : info.warn ? `${info.warn}% used` : info.read ? `${Math.round(info.pct)}% used` : "No reading";
+      chip.classList.toggle("limited", info.limited && !out);
+      chip.classList.toggle("warn", !out && !info.limited && !!info.warn);
+      chip.classList.toggle("out", out);
       const bar = node.querySelector(".bar");
       bar.style.width = fill + "%";
       bar.className = "bar" + (level ? " " + level : "");
       const cnt = node.querySelector(".r-count");
       cnt.classList.toggle("limited", info.limited);
-      cnt.textContent = info.limited
-        ? "Limit reached"
-        : info.read
-          ? `${pctText(info.pct)}${info.weekly != null ? ` \u00b7 weekly ${Math.round(info.weekly)}%` : ""}${info.readAt ? ` \u00b7 ${ago(info.readAt)}` : ""}`
-          : "No reading yet \u00b7 switch to it to read";
-      set(".r-reset", resetText(info) || "");
+      cnt.textContent = out
+        ? "Signed out of Google \u00b7 press Sign in"
+        : info.limited
+          ? "Limit reached"
+          : info.read
+            ? `${pctText(info.pct)}${info.weekly != null ? ` \u00b7 weekly ${Math.round(info.weekly)}%` : ""}${info.readAt ? ` \u00b7 ${ago(info.readAt)}` : ""}`
+            : "No reading yet \u00b7 press \u21bb above to read all";
+      set(".r-reset", out ? "" : resetText(info) || "");
     }
   }
 }
 
-// Ask the background worker to open Gemini's Usage page in a background tab and read it.
-async function refreshNow(btn) {
+// Ask the background worker to open an account's Usage page in a background tab and read it.
+// Works for any signed-in account, not only the one in use.
+async function refreshNow(btn, id = shownActiveId) {
+  if (!id) return;
   if (btn) {
     if (btn.classList.contains("spin")) return;
     btn.classList.add("spin");
   }
   try {
-    await sendBg({ type: "refresh-usage" }); // a failed read comes back as an error message
+    await sendBg({ type: "refresh-usage", profileId: id }); // a failed read comes back as an error message
   } catch (e) {
     toast((e && e.message) || "Could not read Gemini's Usage page.", true);
   } finally {
@@ -1233,7 +879,21 @@ async function refreshNow(btn) {
   }
 }
 
-// On opening the popup: if the last reading is old, read the Usage page again.
+async function refreshAllNow() {
+  const btn = $("#refreshAllBtn");
+  if (btn.classList.contains("spin")) return;
+  btn.classList.add("spin");
+  try {
+    await sendBg({ type: "refresh-all" });
+    toast("Read every signed-in account.");
+  } catch (e) {
+    toast((e && e.message) || "Could not read every account.", true);
+  } finally {
+    btn.classList.remove("spin");
+  }
+}
+
+// On opening the popup: if the account in use has an old reading, read its Usage page again.
 function autoRefresh() {
   if (!shownActiveId || state.meta.autoRefresh === false) return;
   const info = windowInfo(shownActiveId);
@@ -1287,103 +947,39 @@ async function clearDiag() {
   renderDiag();
 }
 
+
 // ----- settings view -----
 function renderSettings() {
   $("#notifyInput").checked = state.meta.notify !== false;
   $("#loudInput").checked = state.meta.loudLimit !== false;
   $("#pillInput").checked = state.meta.pill !== false;
   $("#autoRefreshInput").checked = state.meta.autoRefresh !== false;
+  $("#maskInput").checked = state.meta.maskEmail !== false;
+  for (const b of document.querySelectorAll("#switchSeg button")) b.classList.toggle("on", b.dataset.mode === (state.meta.switchMode === "same" ? "same" : "tab"));
+  const hidden = state.meta.hidden || [];
+  $("#restoreRow").hidden = !hidden.length;
+  $("#restoreDesc").textContent = `${hidden.length} account${hidden.length === 1 ? "" : "s"} you removed from the list. They stay out until you bring them back.`;
   renderDiag();
   applyDiagOpen();
-  $("#about").textContent = `Gemini Account Switcher v${chrome.runtime.getManifest().version} · Data stays on this device`;
-
-  const enc = !!state.meta.encrypted;
-  $("#maskInput").checked = state.meta.maskEmail !== false;
-  $("#confirmInput").checked = !!state.meta.confirmSwitch && enc;
-  $("#autoLockRow").classList.toggle("disabled", !enc);
-  $("#confirmRow").classList.toggle("disabled", !enc);
-  const al = String(state.meta.autoLock ?? 15);
-  for (const b of document.querySelectorAll("#autoLockSeg button")) b.classList.toggle("on", b.dataset.min === al);
-  $("#encTitle").textContent = enc ? "Encryption is on" : "Encryption is off";
-  $("#encDesc").textContent = enc
-    ? "Saved logins are encrypted with your passphrase."
-    : "Saved logins are stored unencrypted on this device.";
-  const ic = $("#encIcon");
-  ic.className = "pref-icon" + (enc ? " ok" : "");
-  ic.replaceChildren(icon(enc ? "shield-halved" : "shield"));
-  $("#encForm").replaceChildren();
-
-  const box = $("#encBox");
-  box.replaceChildren(
-    enc
-      ? el("div", { class: "row-actions" },
-          btnContent(el("button", { class: "btn small", onclick: lockNow }), "lock", "Lock"),
-          btnContent(el("button", { class: "btn small danger-outline", onclick: removePassphrase }), "lock-open", "Remove")
-        )
-      : btnContent(el("button", { class: "btn small primary", onclick: enableEncryptionLater }), "lock", "Enable")
-  );
+  $("#about").textContent = `Gemini Account Switcher v${chrome.runtime.getManifest().version} \u00b7 No logins or cookies are stored`;
 }
 
-// Turn encryption off: ask for the passphrase, decrypt every saved login, and drop the passphrase.
-async function removePassphrase() {
+async function resetAll() {
   const ok = await askConfirm({
-    title: "Remove passphrase?",
-    text: "Enter your passphrase to confirm. Saved logins will be stored unencrypted on this device, and no passphrase will be asked any more.",
-    okLabel: "Remove passphrase",
+    title: "Reset all data?",
+    text: "This clears names, notes, usage readings and settings from this extension. Your Google accounts stay signed in and are listed again.",
+    okLabel: "Reset everything",
     danger: true,
-    passphrase: true,
   });
   if (!ok) return;
-  try {
-    const plain = [];
-    for (const p of state.profiles) plain.push(await decrypt(state.key, p.data));
-    for (let i = 0; i < state.profiles.length; i++) state.profiles[i].data = plain[i];
-    const { salt, verifier, ...rest } = state.meta;
-    state.meta = { ...rest, encrypted: false, confirmSwitch: false };
-    await Promise.all([saveProfiles(), saveMeta()]);
-    await chrome.storage.session.remove(["k", "lastActive"]);
-    state.key = null;
-    renderSettings();
-    toast("Passphrase removed. Saved accounts are now unencrypted.");
-  } catch (err) {
-    toast("Could not remove the passphrase. Nothing was changed.", true);
-  }
+  for (const a of await chrome.alarms.getAll()) if (a.name.startsWith("reset:")) chrome.alarms.clear(a.name);
+  await chrome.storage.local.clear();
+  await chrome.storage.local.set({ meta: { schema: 2 } });
+  await refreshAccounts(true);
+  show("main");
+  renderSettings();
+  renderAll();
 }
-
-async function lockNow() {
-  await chrome.storage.session.remove("k");
-  state.key = null;
-  show("lock");
-  $("#lockPass").focus();
-}
-
-function enableEncryptionLater() {
-  $("#encBox").replaceChildren();
-  const form = $("#encForm");
-  const p1 = el("input", { type: "password", placeholder: "Passphrase (min 6 characters)", autocomplete: "new-password" });
-  const p2 = el("input", { type: "password", placeholder: "Repeat passphrase", autocomplete: "new-password" });
-  const go = btnContent(el("button", { class: "btn small primary" }), "lock", "Encrypt");
-  const cancel = btnContent(el("button", { class: "btn small ghost" }), null, "Cancel");
-  const meterHost = el("div");
-  form.replaceChildren(p1, meterHost, p2, el("div", { class: "row-actions" }, go, cancel));
-  attachStrength(p1, meterHost, p2);
-  addPwToggle(p1);
-  addPwToggle(p2);
-  p1.focus();
-
-  cancel.addEventListener("click", renderSettings);
-  go.addEventListener("click", async () => {
-    if (p1.value.length < MIN_PASSPHRASE) return toast(`Use at least ${MIN_PASSPHRASE} characters.`, true);
-    if (p1.value !== p2.value) return toast("Passphrases did not match.", true);
-    const plain = state.profiles.map((p) => p.data);
-    await startEncryption(p1.value);
-    for (let i = 0; i < state.profiles.length; i++) state.profiles[i].data = await encrypt(state.key, plain[i]);
-    await Promise.all([saveProfiles(), saveMeta()]);
-    renderSettings();
-    toast("Saved accounts are now encrypted. A forgotten passphrase cannot be recovered.");
-  });
-}
-
 
 // ---------- drag and drop reorder ----------
 
@@ -1440,115 +1036,28 @@ function attachDrag(card, id) {
   });
 }
 
-// ---------- encryption setup / unlock ----------
-
-async function startEncryption(pass) {
-  const salt = randomSalt();
-  const key = await deriveKey(pass, salt);
-  state.meta = { ...state.meta, setupDone: true, encrypted: true, salt, verifier: await encrypt(key, { ok: 1 }) };
-  state.key = key;
-  await chrome.storage.session.set({ k: await exportKey(key) });
-}
-
-async function setupEncrypt() {
-  const p1 = $("#setupPass").value;
-  if (p1.length < MIN_PASSPHRASE) return toast(`Use at least ${MIN_PASSPHRASE} characters.`, true);
-  if (p1 !== $("#setupPass2").value) return toast("Passphrases did not match.", true);
-  await startEncryption(p1);
-  await saveMeta();
-  enterMain();
-}
-
-async function setupSkip() {
-  state.meta = { ...state.meta, setupDone: true, encrypted: false };
-  await saveMeta();
-  enterMain();
-}
-
-async function unlock() {
-  try {
-    const key = await deriveKey($("#lockPass").value, state.meta.salt);
-    await decrypt(key, state.meta.verifier);
-    state.key = key;
-    await chrome.storage.session.set({ k: await exportKey(key) });
-    $("#lockPass").value = "";
-    $("#lockErr").hidden = true;
-    $("#lockPass").classList.remove("is-bad");
-    enterMain();
-  } catch {
-    const inp = $("#lockPass");
-    $("#lockErr").hidden = false;
-    inp.classList.add("is-bad");
-    const f = $("#lockForm");
-    f.classList.remove("shake");
-    void f.offsetWidth; // restart the animation
-    f.classList.add("shake");
-    inp.select();
-  }
-}
-
-async function resetAll() {
-  const ok = await askConfirm({
-    title: "Reset all data?",
-    text: "This deletes all saved accounts and the passphrase from this extension.",
-    okLabel: "Reset everything",
-    danger: true,
-  });
-  if (!ok) return;
-  await chrome.storage.local.clear();
-  await chrome.storage.session.clear();
-  await chrome.alarms.clearAll();
-  state.key = null;
-  await load();
-  show("setup");
-}
-
-
-// ---------- auto-lock activity ----------
-// The background worker locks after the chosen idle time; the popup says when it was last used.
-let lastTouch = 0;
-function touch(force = false) {
-  const now = Date.now();
-  if (!state.meta.encrypted || (!force && now - lastTouch < 10000)) return;
-  lastTouch = now;
-  chrome.storage.session.set({ lastActive: now }).catch(() => {});
-}
 
 // ---------- boot ----------
-
-function enterMain() {
-  touch(true);
-  show("main");
-  renderSettings();
-  renderAll();
-  startLive();
-  setTimeout(autoRefresh, 400);
-}
 
 async function init() {
   // Entrance animations play once per popup open; cards re-rendered later stay still.
   document.body.classList.add("intro");
   setTimeout(() => document.body.classList.remove("intro"), 1400);
+  try {
+    await sendBg({ type: "ready" }); // the worker finishes upgrading old data first
+  } catch {
+    /* the worker is starting; storage is readable anyway */
+  }
   await load();
-  document.querySelectorAll('input[type="password"]').forEach(addPwToggle);
 
-  $("#setupEncrypt").addEventListener("click", setupEncrypt);
-  $("#setupSkip").addEventListener("click", setupSkip);
-  $("#setupPass2").addEventListener("keydown", (e) => e.key === "Enter" && setupEncrypt());
-  attachStrength($("#setupPass"), $("#setupMeter"), $("#setupPass2"));
-  $("#lockPass").addEventListener("input", () => {
-    $("#lockErr").hidden = true;
-    $("#lockPass").classList.remove("is-bad");
-  });
-  $("#unlockBtn").addEventListener("click", unlock);
-  $("#lockPass").addEventListener("keydown", (e) => e.key === "Enter" && unlock());
-  $("#closeLockBtn").addEventListener("click", () => window.close());
-  $("#lockPass").addEventListener("keydown", (e) => e.key === "Escape" && window.close());
-  $("#resetAllBtn").addEventListener("click", resetAll);
   $("#resetBtn").addEventListener("click", resetAll);
-  $("#otherBtn").addEventListener("click", signInOther);
-  $("#lockBtn").addEventListener("click", lockNow);
-  $("#settingsBtn").addEventListener("click", () => show("settings"));
+  $("#restoreBtn").addEventListener("click", restoreHidden);
+  $("#otherBtn").addEventListener("click", addAccount);
+  $("#refreshAllBtn").addEventListener("click", refreshAllNow);
+  $("#settingsBtn").addEventListener("click", () => {
+    show("settings");
+    renderSettings();
+  });
   $("#backBtn").addEventListener("click", () => {
     show("main");
     renderAll();
@@ -1574,16 +1083,11 @@ async function init() {
     await saveMeta();
     renderAll();
   });
-  $("#confirmInput").addEventListener("change", async (e) => {
-    state.meta.confirmSwitch = e.target.checked;
-    await saveMeta();
-  });
-  $("#autoLockSeg").addEventListener("click", async (e) => {
-    const b = e.target.closest("button[data-min]");
+  $("#switchSeg").addEventListener("click", async (e) => {
+    const b = e.target.closest("button[data-mode]");
     if (!b) return;
-    state.meta.autoLock = Number(b.dataset.min);
+    state.meta.switchMode = b.dataset.mode;
     await saveMeta();
-    touch(true);
     renderSettings();
   });
   $("#notifyInput").addEventListener("change", async (e) => {
@@ -1607,48 +1111,50 @@ async function init() {
     if (openMenu && !openMenu.contains(e.target) && !e.target.closest(".kebab")) closeMenu();
   });
   document.addEventListener("keydown", (e) => e.key === "Escape" && closeMenu());
-  for (const ev of ["click", "keydown", "mousemove"]) document.addEventListener(ev, () => touch());
 
-  if (!state.meta.setupDone) return show("setup");
-  if (state.meta.encrypted) {
-    const s = await chrome.storage.session.get(["k", "lastActive"]);
-    const mins = Number(state.meta.autoLock ?? 15);
-    if (s.k && mins > 0 && s.lastActive && Date.now() - s.lastActive > mins * 60000) {
-      await chrome.storage.session.remove(["k", "lastActive"]); // idle too long: lock now
-      s.k = null;
-    }
-    if (!s.k) {
-      show("lock");
-      return $("#lockPass").focus();
-    }
-    state.key = await importKey(s.k);
-  }
-  enterMain();
+  // Show what is stored at once, then ask Google who is signed in right now.
+  show("main");
+  renderSettings();
+  renderAll();
+  startLive();
+  await refreshAccounts(true);
+  if (currentView === "main" && !noteEditing) renderAll();
+  setTimeout(autoRefresh, 300);
 }
 
-// Keep countdowns live, and pick up counts recorded by the background worker.
+// Keep countdowns live, and pick up what the background worker records.
 let live = false;
 function startLive() {
   if (live) return;
   live = true;
   setInterval(tickTimers, 1000);
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === "local" && changes.diag) {
+    if (area !== "local") return;
+    if (changes.diag) {
       state.diag = changes.diag.newValue || {};
       if (currentView === "settings") renderDiag();
     }
-    if (area === "local" && changes.notifyError) {
+    if (changes.notifyError) {
       state.notifyError = changes.notifyError.newValue || null;
       renderNotifyErr();
     }
-    if (area !== "local" || !(changes.usage || changes.activeId)) return;
     if (changes.usage) state.usage = changes.usage.newValue || {};
-    if (changes.activeId) {
-      state.activeId = changes.activeId.newValue || null;
-      if (currentView === "main" && !noteEditing) renderAll();
-    } else {
-      tickTimers();
+    let again = false;
+    if (changes.profiles) {
+      state.profiles = changes.profiles.newValue || [];
+      again = true;
     }
+    if (changes.signedIn) {
+      state.signedIn = normSignedIn(changes.signedIn.newValue);
+      again = true;
+    }
+    if (changes.activeId || changes.activeKind) {
+      if (changes.activeId) state.activeId = changes.activeId.newValue || null;
+      if (changes.activeKind) state.activeKind = changes.activeKind.newValue || "default";
+      again = true;
+    }
+    if (again && currentView === "main" && !noteEditing && !dragId) renderAll();
+    else if (changes.usage) tickTimers();
   });
 }
 
